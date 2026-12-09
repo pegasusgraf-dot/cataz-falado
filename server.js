@@ -104,6 +104,50 @@ async function chamarXTTS(caminho, opcoes) {
   }
 }
 
+// Garante o esquema da tabela vozes (tabela + colunas origem/xtts_id).
+// A inicialização do módulo é fire-and-forget e o Vercel serverless não
+// garante que ela termine antes da primeira requisição — por isso cada
+// endpoint de voz aguarda esta função antes de tocar na tabela.
+// A promise é compartilhada entre requisições concorrentes; se falhar,
+// é descartada para a próxima requisição tentar de novo.
+let garantirVozesPromise = null;
+
+async function garantirVozes() {
+  if (!pool) return; // sem banco, é no-op
+  if (!garantirVozesPromise) {
+    garantirVozesPromise = (async () => {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS vozes (
+          id SERIAL PRIMARY KEY,
+          nome VARCHAR(100) NOT NULL,
+          voice_id VARCHAR(100) UNIQUE NOT NULL,
+          genero VARCHAR(20),
+          descricao TEXT,
+          padrao BOOLEAN NOT NULL DEFAULT FALSE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
+
+      // Bancos já criados antes da clonagem ganham as colunas novas.
+      await pool.query(`ALTER TABLE vozes ADD COLUMN IF NOT EXISTS origem VARCHAR(20) NOT NULL DEFAULT 'edge'`);
+      await pool.query(`ALTER TABLE vozes ADD COLUMN IF NOT EXISTS xtts_id VARCHAR(150)`);
+      console.log('Tabela vozes garantida (origem/xtts_id).');
+    })().catch((err) => {
+      garantirVozesPromise = null;
+      console.error('Erro ao garantir tabela vozes:', err);
+      // Não propaga: o endpoint segue e qualquer erro de banco
+      // aparece no tratamento de sempre.
+    });
+  }
+  return garantirVozesPromise;
+}
+
+// As 4 vozes padrão embutidas, no formato da API — usadas como fallback
+// quando o banco não está configurado ou a lista falha.
+function vozesPadraoResposta() {
+  return VOZES_PADRAO.map((v, i) => ({ id: i + 1, origem: 'edge', xtts_id: null, ...v }));
+}
+
 async function inicializarBanco() {
   if (!pool) {
     console.error('Banco não inicializado porque DATABASE_URL não foi configurada.');
@@ -133,21 +177,7 @@ async function inicializarBanco() {
       );
     `);
 
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS vozes (
-        id SERIAL PRIMARY KEY,
-        nome VARCHAR(100) NOT NULL,
-        voice_id VARCHAR(100) UNIQUE NOT NULL,
-        genero VARCHAR(20),
-        descricao TEXT,
-        padrao BOOLEAN NOT NULL DEFAULT FALSE,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-      );
-    `);
-
-    // Bancos já criados antes da clonagem ganham as colunas novas.
-    await pool.query(`ALTER TABLE vozes ADD COLUMN IF NOT EXISTS origem VARCHAR(20) NOT NULL DEFAULT 'edge'`);
-    await pool.query(`ALTER TABLE vozes ADD COLUMN IF NOT EXISTS xtts_id VARCHAR(150)`);
+    await garantirVozes();
 
     const checkVozes = await pool.query('SELECT COUNT(*) AS total FROM vozes');
     if (Number(checkVozes.rows[0].total) === 0) {
@@ -427,9 +457,14 @@ app.get('/api/vozes', async (req, res) => {
     return res.json({
       sucesso: true,
       xtts_configurado: XTTS_CONFIGURADO,
-      vozes: VOZES_PADRAO.map((v, i) => ({ id: i + 1, origem: 'edge', xtts_id: null, ...v })),
+      vozes: vozesPadraoResposta(),
     });
   }
+
+  // Garante a tabela e as colunas origem/xtts_id antes de consultar
+  // (a inicialização do módulo pode não ter terminado nas instâncias
+  // serverless do Vercel).
+  await garantirVozes();
 
   try {
     const lista = await pool.query(
@@ -438,7 +473,12 @@ app.get('/api/vozes', async (req, res) => {
     return res.json({ sucesso: true, xtts_configurado: XTTS_CONFIGURADO, vozes: lista.rows });
   } catch (error) {
     console.error('Erro ao listar vozes:', error);
-    return res.status(500).json({ sucesso: false, mensagem: 'Erro ao buscar vozes.' });
+    // A lista de vozes nunca pode quebrar a tela: devolve as 4 padrão.
+    return res.json({
+      sucesso: true,
+      xtts_configurado: XTTS_CONFIGURADO,
+      vozes: vozesPadraoResposta(),
+    });
   }
 });
 
@@ -446,6 +486,8 @@ app.post('/api/vozes', async (req, res) => {
   if (!pool) {
     return bancoIndisponivel(res, 'Banco de dados não configurado.');
   }
+
+  await garantirVozes();
 
   const { nome, voice_id, genero, descricao } = req.body || {};
   const nomeFinal = String(nome || '').trim();
@@ -504,6 +546,9 @@ app.post('/api/vozes/clonar', (req, res) => {
       return bancoIndisponivel(res, 'Banco de dados não configurado.');
     }
 
+    // Garante a tabela e as colunas origem/xtts_id antes de consultar/salvar.
+    await garantirVozes();
+
     const nome = String((req.body && req.body.nome) || '').trim();
     const descricao = String((req.body && req.body.descricao) || '').trim();
 
@@ -551,7 +596,17 @@ app.post('/api/vozes/clonar', (req, res) => {
         } catch (e) { /* sem corpo */ }
         return res.status(502).json({ sucesso: false, mensagem: `Serviço de clonagem respondeu com erro (HTTP ${status}).${detalhe}` });
       }
+    } catch (error) {
+      if (error && error.timeout) {
+        return res.status(502).json({ sucesso: false, mensagem: error.message });
+      }
+      console.error('Erro ao clonar voz:', error && error.message ? error.message : error);
+      return res.status(502).json({ sucesso: false, mensagem: 'Serviço de clonagem indisponível no momento. Tente novamente.' });
+    }
 
+    // Voz clonada no serviço: agora salva na lista do app (tabela vozes),
+    // para ficar junto com as outras vozes e persistir entre redeploys.
+    try {
       const nova = await pool.query(
         `INSERT INTO vozes (nome, voice_id, genero, descricao, padrao, origem, xtts_id)
          VALUES ($1, $2, $3, $4, FALSE, 'clone', $5)
@@ -561,14 +616,11 @@ app.post('/api/vozes/clonar', (req, res) => {
 
       return res.status(201).json({ sucesso: true, voz: nova.rows[0] });
     } catch (error) {
-      if (error && error.timeout) {
-        return res.status(502).json({ sucesso: false, mensagem: error.message });
-      }
       if (error && error.code === '23505') {
         return res.status(409).json({ sucesso: false, mensagem: 'Já existe uma voz com esse nome.' });
       }
-      console.error('Erro ao clonar voz:', error && error.message ? error.message : error);
-      return res.status(502).json({ sucesso: false, mensagem: 'Serviço de clonagem indisponível no momento. Tente novamente.' });
+      console.error('Voz clonada no XTTS, mas erro ao salvar na lista de vozes:', error);
+      return res.status(500).json({ sucesso: false, mensagem: 'A voz foi clonada no serviço, mas não pôde ser salva na lista de vozes. Tente novamente.' });
     }
   });
 });
@@ -577,6 +629,8 @@ app.delete('/api/vozes/:id', async (req, res) => {
   if (!pool) {
     return bancoIndisponivel(res, 'Banco de dados não configurado.');
   }
+
+  await garantirVozes();
 
   const { id } = req.params;
 
@@ -623,6 +677,9 @@ app.post('/api/falar', async (req, res) => {
 
   if (pool) {
     try {
+      // Garante a tabela e as colunas origem/xtts_id antes de consultar.
+      await garantirVozes();
+
       const ehIdNumerico = /^\d+$/.test(String(voz || ''));
       const resultado = await pool.query(
         ehIdNumerico
