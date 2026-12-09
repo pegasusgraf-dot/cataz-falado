@@ -10,6 +10,7 @@
     "node": "26.x"
   },
   "dependencies": {
+    "@andresaya/edge-tts": "^1.9.1",
     "express": "^4.21.2",
     "pg": "^8.17.0"
   }
