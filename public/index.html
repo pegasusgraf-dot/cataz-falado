@@ -631,6 +631,33 @@
           </form>
         </div>
 
+        <div id="secao-clonar" style="margin-top: 18px; padding: 16px; border: 1.5px solid #e2e8f0; border-radius: 12px; background: #fff;">
+          <h3 style="margin:0 0 4px; font-family:'Manrope';">Clonar voz</h3>
+          <p style="margin:0 0 12px; font-size:0.82rem; color: var(--muted);">Suba um áudio com a voz que você quer clonar e o app passa a falar com ela, como o ElevenLabs — grátis. Áudio de 6 a 30 segundos, voz limpa, sem música de fundo. Formatos WAV ou MP3.</p>
+          <p id="aviso-xtts" class="hidden" style="margin:0 0 12px; font-size:0.85rem; color: var(--danger);">Para clonar vozes, configure o serviço XTTS gratuito — veja o LEIA-ME-VOZES.md.</p>
+          <form id="form-clonar-voz" class="ad-form">
+            <div class="field-row">
+              <label class="field">
+                Áudio da voz
+                <input id="input-clonar-audio" type="file" accept="audio/*">
+              </label>
+              <label class="field">
+                Nome da voz clonada
+                <input id="input-clonar-nome" placeholder="Ex.: Voz do Paulo">
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field">
+                Descrição (opcional)
+                <input id="input-clonar-descricao" placeholder="Ex.: voz do dono da loja">
+              </label>
+            </div>
+            <div class="ad-actions">
+              <button id="btn-clonar-voz" type="submit" class="button button-primary">Clonar voz</button>
+            </div>
+          </form>
+        </div>
+
         <div id="lista-usuarios" class="hidden" style="margin-top: 26px;">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom: 12px; flex-wrap: wrap;">
             <h3 style="margin:0; font-family:'Manrope';">Gerenciar usuários</h3>
@@ -769,10 +796,10 @@
       // ---------- VOZES NEURAIS (Microsoft Edge TTS) ----------
       // Mesmas 4 vozes padrão do servidor; usadas se /api/vozes falhar.
       const VOZES_PADRAO = [
-        { id: 1, nome: 'Francisca (feminina)', voice_id: 'pt-BR-FranciscaNeural', genero: 'feminina', descricao: 'Voz feminina de locução, clara e natural.', padrao: true },
-        { id: 2, nome: 'Antônio (masculino)', voice_id: 'pt-BR-AntonioNeural', genero: 'masculina', descricao: 'Voz masculina de locução, grave e natural.', padrao: true },
-        { id: 3, nome: 'Brenda (feminina)', voice_id: 'pt-BR-BrendaNeural', genero: 'feminina', descricao: 'Voz feminina de locução, jovem e natural.', padrao: true },
-        { id: 4, nome: 'Donato (masculino)', voice_id: 'pt-BR-DonatoNeural', genero: 'masculina', descricao: 'Voz masculina de locução, firme e natural.', padrao: true },
+        { id: 1, nome: 'Francisca (feminina)', voice_id: 'pt-BR-FranciscaNeural', genero: 'feminina', descricao: 'Voz feminina de locução, clara e natural.', padrao: true, origem: 'edge', xtts_id: null },
+        { id: 2, nome: 'Antônio (masculino)', voice_id: 'pt-BR-AntonioNeural', genero: 'masculina', descricao: 'Voz masculina de locução, grave e natural.', padrao: true, origem: 'edge', xtts_id: null },
+        { id: 3, nome: 'Brenda (feminina)', voice_id: 'pt-BR-BrendaNeural', genero: 'feminina', descricao: 'Voz feminina de locução, jovem e natural.', padrao: true, origem: 'edge', xtts_id: null },
+        { id: 4, nome: 'Donato (masculino)', voice_id: 'pt-BR-DonatoNeural', genero: 'masculina', descricao: 'Voz masculina de locução, firme e natural.', padrao: true, origem: 'edge', xtts_id: null },
       ];
 
       // Nomes antigos do seletor mapeados para as vozes neurais.
@@ -800,13 +827,20 @@
         vozes.forEach(v => {
           const opcao = document.createElement('option');
           opcao.value = v.voice_id;
-          opcao.textContent = `${v.nome} (${v.genero || 'voz'})`;
+          opcao.textContent = `${v.nome} (${v.genero || 'voz'})${v.origem === 'clone' ? ' — clone' : ''}`;
           selectTipoVoz.appendChild(opcao);
         });
         restaurarVozSelecionada();
         if (!selectTipoVoz.value && selectTipoVoz.options.length > 0) {
           selectTipoVoz.value = selectTipoVoz.options[0].value;
         }
+      }
+
+      function atualizarAvisoXtts(xttsConfigurado) {
+        const aviso = document.getElementById('aviso-xtts');
+        if (!aviso) return;
+        if (xttsConfigurado === false) aviso.classList.remove('hidden');
+        else aviso.classList.add('hidden');
       }
 
       async function carregarVozesServidor() {
@@ -817,6 +851,7 @@
             throw new Error('Lista de vozes indisponível');
           }
           vozesServidor = dados.vozes;
+          atualizarAvisoXtts(dados.xtts_configurado);
         } catch (error) {
           vozesServidor = VOZES_PADRAO;
         }
@@ -833,7 +868,7 @@
           linha.style.cssText = 'display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 12px; border:1px solid #e2e8f0; border-radius:8px; background:#f8fafc;';
           const nome = document.createElement('span');
           nome.style.fontSize = '0.85rem';
-          nome.textContent = `${v.nome} (${v.genero || 'voz'})${v.padrao ? ' — padrão' : ''}`;
+          nome.textContent = `${v.nome} (${v.genero || 'voz'})${v.padrao ? ' — padrão' : ''}${v.origem === 'clone' ? ' — clone' : ''}`;
           linha.appendChild(nome);
           if (!v.padrao) {
             const botao = document.createElement('button');
@@ -895,6 +930,47 @@
         } catch (error) {
           console.error(error);
           setMessage(anuncioMessage, error.message || 'Erro ao adicionar voz.', 'var(--danger)');
+        }
+      }
+
+      // Clonagem de voz (XTTS): sobe um áudio e cria uma voz clonada.
+      async function clonarVoz(event) {
+        event.preventDefault();
+        const arquivo = document.getElementById('input-clonar-audio').files[0];
+        const nome = document.getElementById('input-clonar-nome').value.trim();
+        const descricao = document.getElementById('input-clonar-descricao').value.trim();
+        const btn = document.getElementById('btn-clonar-voz');
+        if (!arquivo || !nome) {
+          setMessage(anuncioMessage, 'Escolha um arquivo de áudio e informe o nome da voz.', 'var(--danger)');
+          return;
+        }
+        btn.disabled = true;
+        setMessage(anuncioMessage, 'Clonando voz, pode levar até 2 minutos na primeira vez...', 'var(--muted)');
+        try {
+          const form = new FormData();
+          form.append('audio', arquivo);
+          form.append('nome', nome);
+          form.append('descricao', descricao);
+          const resposta = await fetch('/api/vozes/clonar', { method: 'POST', body: form });
+          const dados = await resposta.json().catch(() => ({}));
+          if (!resposta.ok || !dados.sucesso) {
+            if (dados.xtts_nao_configurado) atualizarAvisoXtts(false);
+            throw new Error(dados.mensagem || 'Erro ao clonar voz.');
+          }
+          setMessage(anuncioMessage, `Voz "${nome}" clonada!`, 'var(--success)');
+          document.getElementById('input-clonar-audio').value = '';
+          document.getElementById('input-clonar-nome').value = '';
+          document.getElementById('input-clonar-descricao').value = '';
+          await carregarVozesServidor();
+          if (dados.voz && dados.voz.voice_id) {
+            selectTipoVoz.value = dados.voz.voice_id;
+            localStorage.setItem('syncstore_voz', dados.voz.voice_id);
+          }
+        } catch (error) {
+          console.error(error);
+          setMessage(anuncioMessage, error.message || 'Erro ao clonar voz.', 'var(--danger)');
+        } finally {
+          btn.disabled = false;
         }
       }
 
@@ -1424,6 +1500,7 @@
       btnGerarAnuncio.addEventListener('click', gerarTextoAnuncio);
       btnSalvarAnuncio.addEventListener('click', salvarAnuncio);
       btnGerarAudio.addEventListener('click', reproduzirAudio);
+      document.getElementById('form-clonar-voz').addEventListener('submit', clonarVoz);
       selectTipoVoz.addEventListener('change', () => {
         if (selectTipoVoz.value) localStorage.setItem('syncstore_voz', selectTipoVoz.value);
       });
