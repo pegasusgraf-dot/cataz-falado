@@ -538,8 +538,7 @@
             <div style="display: flex; align-items: center; gap: 8px;">
               <label for="select-tipo-voz" style="font-size: 0.82rem; font-weight: 600; color: var(--muted);">Locutor:</label>
               <select id="select-tipo-voz" style="padding: 8px 12px; font-size: 0.85rem; border-radius: 8px; border: 1.5px solid #cbd5e1; background: #fff;">
-                <option value="feminina">Feminina 👩</option>
-                <option value="masculina" selected>Masculina Super Grossa 🎙️👨</option>
+                <option value="">Carregando vozes...</option>
               </select>
               <button id="btn-gerar-audio" type="button" class="button button-ghost" style="padding: 10px 14px;">🔊 Reproduzir</button>
             </div>
@@ -581,6 +580,54 @@
             </div>
 
             <p id="anuncio-message" class="form-message" role="status"></p>
+          </form>
+        </div>
+
+        <div id="secao-vozes" style="margin-top: 18px; padding: 16px; border: 1.5px solid #e2e8f0; border-radius: 12px; background: #fff;">
+          <h3 style="margin:0 0 4px; font-family:'Manrope';">Vozes de locução</h3>
+          <p style="margin:0 0 12px; font-size:0.82rem; color: var(--muted);">Vozes neurais (Microsoft Edge TTS), gratuitas e com som humano. As vozes padrão não podem ser removidas.</p>
+          <div id="lista-vozes" style="display:flex; flex-direction:column; gap:8px; margin-bottom:14px;"></div>
+          <form id="form-adicionar-voz" class="ad-form" style="border-top:1px solid #e2e8f0; padding-top:12px;">
+            <h4 style="margin:0 0 8px; font-family:'Manrope';">Adicionar voz</h4>
+            <div class="field-row">
+              <label class="field">
+                Nome
+                <input id="input-nova-voz-nome" placeholder="Ex.: Elza (feminina)">
+              </label>
+              <label class="field">
+                Código da voz
+                <input id="input-nova-voz-codigo" placeholder="Ex.: pt-BR-ElzaNeural">
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field">
+                Sugestões de vozes pt-BR
+                <select id="select-sugestao-voz">
+                  <option value="">Escolher uma voz conhecida...</option>
+                  <option value="pt-BR-FranciscaNeural">Francisca (feminina)</option>
+                  <option value="pt-BR-AntonioNeural">Antônio (masculino)</option>
+                  <option value="pt-BR-BrendaNeural">Brenda (feminina)</option>
+                  <option value="pt-BR-DonatoNeural">Donato (masculino)</option>
+                  <option value="pt-BR-ElzaNeural">Elza (feminina)</option>
+                  <option value="pt-BR-FabioNeural">Fábio (masculino)</option>
+                  <option value="pt-BR-JulioNeural">Júlio (masculino)</option>
+                  <option value="pt-BR-LucianaNeural">Luciana (feminina)</option>
+                  <option value="pt-BR-ManuelaNeural">Manuela (feminina)</option>
+                  <option value="pt-BR-ThalitaNeural">Thalita (feminina)</option>
+                  <option value="pt-BR-YaraNeural">Yara (feminina)</option>
+                </select>
+              </label>
+              <label class="field">
+                Gênero
+                <select id="input-nova-voz-genero">
+                  <option value="feminina">Feminina</option>
+                  <option value="masculina">Masculina</option>
+                </select>
+              </label>
+            </div>
+            <div class="ad-actions">
+              <button id="btn-adicionar-voz" type="submit" class="button button-primary">Adicionar voz</button>
+            </div>
           </form>
         </div>
 
@@ -717,6 +764,159 @@
           vozEncontrada = listaVozesPt.find(v => termosFemininos.some(termo => v.name.toLowerCase().includes(termo)));
           return { voz: vozEncontrada || listaVozesPt[0], pitch: 1.05 };
         }
+      }
+
+      // ---------- VOZES NEURAIS (Microsoft Edge TTS) ----------
+      // Mesmas 4 vozes padrão do servidor; usadas se /api/vozes falhar.
+      const VOZES_PADRAO = [
+        { id: 1, nome: 'Francisca (feminina)', voice_id: 'pt-BR-FranciscaNeural', genero: 'feminina', descricao: 'Voz feminina de locução, clara e natural.', padrao: true },
+        { id: 2, nome: 'Antônio (masculino)', voice_id: 'pt-BR-AntonioNeural', genero: 'masculina', descricao: 'Voz masculina de locução, grave e natural.', padrao: true },
+        { id: 3, nome: 'Brenda (feminina)', voice_id: 'pt-BR-BrendaNeural', genero: 'feminina', descricao: 'Voz feminina de locução, jovem e natural.', padrao: true },
+        { id: 4, nome: 'Donato (masculino)', voice_id: 'pt-BR-DonatoNeural', genero: 'masculina', descricao: 'Voz masculina de locução, firme e natural.', padrao: true },
+      ];
+
+      // Nomes antigos do seletor mapeados para as vozes neurais.
+      const MAPA_VOZES_ANTIGAS = { feminina: 'pt-BR-FranciscaNeural', masculina: 'pt-BR-AntonioNeural' };
+
+      let vozesServidor = [];
+      let audioAtual = null;
+
+      function vozSelecionada() {
+        const valor = selectTipoVoz.value;
+        if (!valor) return null;
+        return MAPA_VOZES_ANTIGAS[valor] || valor;
+      }
+
+      function restaurarVozSelecionada() {
+        const salva = localStorage.getItem('syncstore_voz');
+        if (!salva) return;
+        const voiceId = MAPA_VOZES_ANTIGAS[salva] || salva;
+        const opcao = Array.from(selectTipoVoz.options).find(o => o.value === voiceId);
+        if (opcao) selectTipoVoz.value = voiceId;
+      }
+
+      function preencherSelectVoz(vozes) {
+        selectTipoVoz.innerHTML = '';
+        vozes.forEach(v => {
+          const opcao = document.createElement('option');
+          opcao.value = v.voice_id;
+          opcao.textContent = `${v.nome} (${v.genero || 'voz'})`;
+          selectTipoVoz.appendChild(opcao);
+        });
+        restaurarVozSelecionada();
+        if (!selectTipoVoz.value && selectTipoVoz.options.length > 0) {
+          selectTipoVoz.value = selectTipoVoz.options[0].value;
+        }
+      }
+
+      async function carregarVozesServidor() {
+        try {
+          const resposta = await fetch('/api/vozes');
+          const dados = await resposta.json();
+          if (!resposta.ok || !dados.sucesso || !Array.isArray(dados.vozes) || dados.vozes.length === 0) {
+            throw new Error('Lista de vozes indisponível');
+          }
+          vozesServidor = dados.vozes;
+        } catch (error) {
+          vozesServidor = VOZES_PADRAO;
+        }
+        preencherSelectVoz(vozesServidor);
+        listarVozesGerenciar();
+      }
+
+      function listarVozesGerenciar() {
+        const container = document.getElementById('lista-vozes');
+        if (!container) return;
+        container.innerHTML = '';
+        vozesServidor.forEach(v => {
+          const linha = document.createElement('div');
+          linha.style.cssText = 'display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 12px; border:1px solid #e2e8f0; border-radius:8px; background:#f8fafc;';
+          const nome = document.createElement('span');
+          nome.style.fontSize = '0.85rem';
+          nome.textContent = `${v.nome} (${v.genero || 'voz'})${v.padrao ? ' — padrão' : ''}`;
+          linha.appendChild(nome);
+          if (!v.padrao) {
+            const botao = document.createElement('button');
+            botao.type = 'button';
+            botao.className = 'button button-ghost';
+            botao.style.padding = '4px 10px';
+            botao.textContent = 'Remover';
+            botao.addEventListener('click', () => removerVoz(v.id, v.nome));
+            linha.appendChild(botao);
+          }
+          container.appendChild(linha);
+        });
+      }
+
+      async function removerVoz(id, nome) {
+        if (!confirm(`Remover a voz "${nome}"?`)) return;
+        try {
+          const resposta = await fetch(`/api/vozes/${id}`, { method: 'DELETE' });
+          const dados = await resposta.json();
+          if (!resposta.ok || !dados.sucesso) {
+            throw new Error(dados.mensagem || 'Erro ao remover voz.');
+          }
+          setMessage(anuncioMessage, `Voz "${nome}" removida.`, 'var(--success)');
+          await carregarVozesServidor();
+        } catch (error) {
+          console.error(error);
+          setMessage(anuncioMessage, error.message || 'Erro ao remover voz.', 'var(--danger)');
+        }
+      }
+
+      async function adicionarVoz(event) {
+        event.preventDefault();
+        const nome = document.getElementById('input-nova-voz-nome').value.trim();
+        const codigo = document.getElementById('input-nova-voz-codigo').value.trim();
+        const genero = document.getElementById('input-nova-voz-genero').value;
+        if (!nome || !codigo) {
+          setMessage(anuncioMessage, 'Informe o nome e o código da voz.', 'var(--danger)');
+          return;
+        }
+        try {
+          const resposta = await fetch('/api/vozes', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ nome, voice_id: codigo, genero })
+          });
+          const dados = await resposta.json();
+          if (!resposta.ok || !dados.sucesso) {
+            throw new Error(dados.mensagem || 'Erro ao adicionar voz.');
+          }
+          setMessage(anuncioMessage, `Voz "${nome}" adicionada!`, 'var(--success)');
+          document.getElementById('input-nova-voz-nome').value = '';
+          document.getElementById('input-nova-voz-codigo').value = '';
+          document.getElementById('select-sugestao-voz').value = '';
+          await carregarVozesServidor();
+          if (dados.voz && dados.voz.voice_id) {
+            selectTipoVoz.value = dados.voz.voice_id;
+            localStorage.setItem('syncstore_voz', dados.voz.voice_id);
+          }
+        } catch (error) {
+          console.error(error);
+          setMessage(anuncioMessage, error.message || 'Erro ao adicionar voz.', 'var(--danger)');
+        }
+      }
+
+      // Fallback: voz do navegador (speechSynthesis), usada só se o
+      // serviço neural falhar. Mantém o comportamento antigo.
+      function reproduzirComVozNavegador(mensagem, voiceId) {
+        if (!('speechSynthesis' in window)) {
+          setMessage(anuncioMessage, 'Seu navegador não suporta reprodução por voz.', 'var(--danger)');
+          return;
+        }
+        const vozAtual = vozesServidor.find(v => v.voice_id === voiceId);
+        const tipoDesejado = vozAtual && vozAtual.genero === 'masculina' ? 'masculina' : 'feminina';
+        const selecao = obterVozPorTipo(tipoDesejado);
+        const utterance = new SpeechSynthesisUtterance(mensagem);
+        utterance.lang = 'pt-BR';
+        if (selecao && selecao.voz) {
+          utterance.voice = selecao.voz;
+          utterance.pitch = selecao.pitch;
+        }
+        utterance.rate = 1.0;
+        speechSynthesis.cancel();
+        speechSynthesis.speak(utterance);
       }
 
       function setMessage(el, text, color = 'var(--muted)') {
@@ -1104,34 +1304,54 @@
         }
       }
 
-      function reproduzirAudio() {
+      async function reproduzirAudio() {
         const mensagem = inputTextoAnuncio.value.trim() || ultimoTextoGerado;
         if (!mensagem) {
           setMessage(anuncioMessage, 'Gere ou escreva um anúncio antes de reproduzir.', 'var(--danger)');
           return;
         }
 
-        if (!('speechSynthesis' in window)) {
-          setMessage(anuncioMessage, 'Seu navegador não suporta reprodução por voz.', 'var(--danger)');
-          return;
+        const voiceId = vozSelecionada() || VOZES_PADRAO[0].voice_id;
+        const vozAtual = vozesServidor.find(v => v.voice_id === voiceId);
+        const nomeVoz = vozAtual ? vozAtual.nome : voiceId;
+
+        setMessage(anuncioMessage, `Gerando áudio com ${nomeVoz}...`, 'var(--muted)');
+        btnGerarAudio.disabled = true;
+
+        try {
+          const resposta = await fetch('/api/falar', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ texto: mensagem, voz: voiceId })
+          });
+
+          if (!resposta.ok) {
+            throw new Error('Serviço de voz indisponível');
+          }
+
+          const blob = await resposta.blob();
+          if (!blob || blob.size === 0) {
+            throw new Error('Áudio vazio');
+          }
+
+          if (audioAtual) {
+            audioAtual.pause();
+            audioAtual = null;
+          }
+          if ('speechSynthesis' in window) speechSynthesis.cancel();
+
+          audioAtual = new Audio(URL.createObjectURL(blob));
+          audioAtual.play().catch(() => {
+            setMessage(anuncioMessage, 'Não foi possível tocar o áudio neste navegador.', 'var(--danger)');
+          });
+          setMessage(anuncioMessage, `Reproduzindo com ${nomeVoz}...`, 'var(--success)');
+        } catch (error) {
+          console.error(error);
+          reproduzirComVozNavegador(mensagem, voiceId);
+          setMessage(anuncioMessage, `Serviço de voz neural indisponível — usando a voz do navegador (${nomeVoz}).`, 'var(--danger)');
+        } finally {
+          btnGerarAudio.disabled = false;
         }
-
-        const tipoVozDesejada = selectTipoVoz.value;
-        const selecao = obterVozPorTipo(tipoVozDesejada);
-
-        const utterance = new SpeechSynthesisUtterance(mensagem);
-        utterance.lang = 'pt-BR';
-
-        if (selecao && selecao.voz) {
-          utterance.voice = selecao.voz;
-          utterance.pitch = selecao.pitch;
-        }
-
-        utterance.rate = 1.0;
-
-        speechSynthesis.cancel();
-        speechSynthesis.speak(utterance);
-        setMessage(anuncioMessage, `Reproduzindo com voz ${tipoVozDesejada}...`, 'var(--success)');
       }
 
       async function realizarLogin(event) {
@@ -1204,6 +1424,21 @@
       btnGerarAnuncio.addEventListener('click', gerarTextoAnuncio);
       btnSalvarAnuncio.addEventListener('click', salvarAnuncio);
       btnGerarAudio.addEventListener('click', reproduzirAudio);
+      selectTipoVoz.addEventListener('change', () => {
+        if (selectTipoVoz.value) localStorage.setItem('syncstore_voz', selectTipoVoz.value);
+      });
+      document.getElementById('form-adicionar-voz').addEventListener('submit', adicionarVoz);
+      document.getElementById('select-sugestao-voz').addEventListener('change', (event) => {
+        const codigo = event.target.value;
+        if (!codigo) return;
+        document.getElementById('input-nova-voz-codigo').value = codigo;
+        const nomeSugerido = event.target.options[event.target.selectedIndex].textContent.trim();
+        const campoNome = document.getElementById('input-nova-voz-nome');
+        if (!campoNome.value.trim()) campoNome.value = nomeSugerido;
+        const generoSugerido = /masculino/i.test(nomeSugerido) ? 'masculina' : 'feminina';
+        document.getElementById('input-nova-voz-genero').value = generoSugerido;
+      });
+      carregarVozesServidor();
       btnLimparFiltro.addEventListener('click', () => {
         filtroDataAnuncio.value = '';
         aplicarFiltroAnuncios();
