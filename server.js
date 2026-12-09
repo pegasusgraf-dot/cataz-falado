@@ -2,6 +2,24 @@ const express = require('express');
 const { Pool } = require('pg');
 const path = require('path');
 const { EdgeTTS } = require('@andresaya/edge-tts');
+const multer = require('multer');
+
+// Serviço de clonagem de voz (XTTS-v2) — gratuito, no Hugging Face Spaces.
+// Sem essas variáveis a clonagem fica indisponível, mas o app continua
+// funcionando com as vozes neurais (Edge TTS).
+const XTTS_URL = (process.env.XTTS_URL || '').trim().replace(/\/+$/, '');
+const XTTS_KEY = (process.env.XTTS_KEY || '').trim();
+const XTTS_CONFIGURADO = Boolean(XTTS_URL);
+
+// Upload de áudio para clonagem: em memória, até 10 MB, só audio/*.
+const uploadAudio = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype && file.mimetype.startsWith('audio/')) cb(null, true);
+    else cb(new Error('O arquivo precisa ser um áudio (WAV ou MP3).'));
+  },
+});
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -48,6 +66,44 @@ function mapearVozAntiga(voz) {
   return MAPA_VOZES_ANTIGAS[String(voz).trim().toLowerCase()] || null;
 }
 
+// Slug seguro para o voice_id de uma voz clonada (ex.: "Voz do Paulo" -> "voz-do-paulo").
+function gerarSlug(nome) {
+  const slug = String(nome || '')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug || 'voz-clonada';
+}
+
+function xttsNaoConfigurado(res) {
+  return res.status(503).json({
+    sucesso: false,
+    mensagem: 'Clonagem de voz não configurada. Configure o serviço XTTS gratuito (XTTS_URL e XTTS_KEY) — veja o LEIA-ME-VOZES.md.',
+    xtts_nao_configurado: true,
+  });
+}
+
+// Chama o serviço XTTS com timeout; devolve { ok, status, body, texto }.
+// Não deixa a requisição travar esperando um Space que está dormindo.
+async function chamarXTTS(caminho, opcoes) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 120000);
+  try {
+    const resp = await fetch(`${XTTS_URL}${caminho}`, { ...opcoes, signal: controller.signal });
+    return { ok: resp.ok, status: resp.status, resp };
+  } catch (error) {
+    if (error && error.name === 'AbortError') {
+      const e = new Error('O serviço de clonagem demorou demais para responder (pode estar acordando). Tente novamente em 1 minuto.');
+      e.timeout = true;
+      throw e;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function inicializarBanco() {
   if (!pool) {
     console.error('Banco não inicializado porque DATABASE_URL não foi configurada.');
@@ -88,6 +144,10 @@ async function inicializarBanco() {
         created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
     `);
+
+    // Bancos já criados antes da clonagem ganham as colunas novas.
+    await pool.query(`ALTER TABLE vozes ADD COLUMN IF NOT EXISTS origem VARCHAR(20) NOT NULL DEFAULT 'edge'`);
+    await pool.query(`ALTER TABLE vozes ADD COLUMN IF NOT EXISTS xtts_id VARCHAR(150)`);
 
     const checkVozes = await pool.query('SELECT COUNT(*) AS total FROM vozes');
     if (Number(checkVozes.rows[0].total) === 0) {
@@ -366,15 +426,16 @@ app.get('/api/vozes', async (req, res) => {
   if (!pool) {
     return res.json({
       sucesso: true,
-      vozes: VOZES_PADRAO.map((v, i) => ({ id: i + 1, ...v })),
+      xtts_configurado: XTTS_CONFIGURADO,
+      vozes: VOZES_PADRAO.map((v, i) => ({ id: i + 1, origem: 'edge', xtts_id: null, ...v })),
     });
   }
 
   try {
     const lista = await pool.query(
-      'SELECT id, nome, voice_id, genero, descricao, padrao FROM vozes ORDER BY padrao DESC, nome ASC'
+      'SELECT id, nome, voice_id, genero, descricao, padrao, origem, xtts_id FROM vozes ORDER BY padrao DESC, nome ASC'
     );
-    return res.json({ sucesso: true, vozes: lista.rows });
+    return res.json({ sucesso: true, xtts_configurado: XTTS_CONFIGURADO, vozes: lista.rows });
   } catch (error) {
     console.error('Erro ao listar vozes:', error);
     return res.status(500).json({ sucesso: false, mensagem: 'Erro ao buscar vozes.' });
@@ -405,9 +466,9 @@ app.post('/api/vozes', async (req, res) => {
     }
 
     const nova = await pool.query(
-      `INSERT INTO vozes (nome, voice_id, genero, descricao, padrao)
-       VALUES ($1, $2, $3, $4, FALSE)
-       RETURNING id, nome, voice_id, genero, descricao, padrao`,
+      `INSERT INTO vozes (nome, voice_id, genero, descricao, padrao, origem)
+       VALUES ($1, $2, $3, $4, FALSE, 'edge')
+       RETURNING id, nome, voice_id, genero, descricao, padrao, origem, xtts_id`,
       [nomeFinal, voiceIdFinal, String(genero || '').trim() || null, String(descricao || '').trim() || null]
     );
 
@@ -419,6 +480,97 @@ app.post('/api/vozes', async (req, res) => {
     console.error('Erro ao cadastrar voz:', error);
     return res.status(500).json({ sucesso: false, mensagem: 'Erro ao cadastrar voz.' });
   }
+});
+
+// ---------- CLONAGEM DE VOZ (XTTS-v2, estilo ElevenLabs, grátis) ----------
+// O serviço XTTS roda fora do Vercel (Hugging Face Space gratuito).
+// Sem XTTS_URL/XTTS_KEY, só a clonagem fica indisponível (503 claro);
+// o resto do app continua funcionando com as vozes neurais.
+
+app.post('/api/vozes/clonar', (req, res) => {
+  uploadAudio.single('audio')(req, res, async (err) => {
+    if (err) {
+      const msg = err.code === 'LIMIT_FILE_SIZE'
+        ? 'O áudio é grande demais (máximo 10 MB).'
+        : (err.message || 'Arquivo de áudio inválido.');
+      return res.status(400).json({ sucesso: false, mensagem: msg });
+    }
+
+    if (!XTTS_CONFIGURADO) {
+      return xttsNaoConfigurado(res);
+    }
+
+    if (!pool) {
+      return bancoIndisponivel(res, 'Banco de dados não configurado.');
+    }
+
+    const nome = String((req.body && req.body.nome) || '').trim();
+    const descricao = String((req.body && req.body.descricao) || '').trim();
+
+    if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+      return res.status(400).json({ sucesso: false, mensagem: 'Envie um arquivo de áudio (WAV ou MP3, 6 a 30 segundos).' });
+    }
+
+    if (!nome) {
+      return res.status(400).json({ sucesso: false, mensagem: 'Informe o nome da voz clonada.' });
+    }
+
+    // Slug único para o voice_id (e para o name enviado ao XTTS).
+    let slug = gerarSlug(nome);
+    let baseSlug = slug;
+    let n = 2;
+    try {
+      while (true) {
+        const existe = await pool.query('SELECT 1 FROM vozes WHERE voice_id = $1', [slug]);
+        if (existe.rows.length === 0) break;
+        slug = `${baseSlug}-${n}`;
+        n += 1;
+      }
+    } catch (error) {
+      console.error('Erro ao verificar slug da voz:', error);
+      return res.status(500).json({ sucesso: false, mensagem: 'Erro interno no servidor.' });
+    }
+
+    try {
+      const form = new FormData();
+      form.append('audio', new Blob([req.file.buffer], { type: req.file.mimetype || 'audio/wav' }), req.file.originalname || 'voz.wav');
+      form.append('name', slug);
+      form.append('description', descricao);
+
+      const { ok, status, resp } = await chamarXTTS('/clone', {
+        method: 'POST',
+        headers: { key: XTTS_KEY },
+        body: form,
+      });
+
+      if (!ok) {
+        let detalhe = '';
+        try {
+          const texto = await resp.text();
+          detalhe = texto ? ` (${texto.slice(0, 200)})` : '';
+        } catch (e) { /* sem corpo */ }
+        return res.status(502).json({ sucesso: false, mensagem: `Serviço de clonagem respondeu com erro (HTTP ${status}).${detalhe}` });
+      }
+
+      const nova = await pool.query(
+        `INSERT INTO vozes (nome, voice_id, genero, descricao, padrao, origem, xtts_id)
+         VALUES ($1, $2, $3, $4, FALSE, 'clone', $5)
+         RETURNING id, nome, voice_id, genero, descricao, padrao, origem, xtts_id`,
+        [nome, slug, null, descricao || null, slug]
+      );
+
+      return res.status(201).json({ sucesso: true, voz: nova.rows[0] });
+    } catch (error) {
+      if (error && error.timeout) {
+        return res.status(502).json({ sucesso: false, mensagem: error.message });
+      }
+      if (error && error.code === '23505') {
+        return res.status(409).json({ sucesso: false, mensagem: 'Já existe uma voz com esse nome.' });
+      }
+      console.error('Erro ao clonar voz:', error && error.message ? error.message : error);
+      return res.status(502).json({ sucesso: false, mensagem: 'Serviço de clonagem indisponível no momento. Tente novamente.' });
+    }
+  });
 });
 
 app.delete('/api/vozes/:id', async (req, res) => {
@@ -439,7 +591,7 @@ app.delete('/api/vozes/:id', async (req, res) => {
     }
 
     const removida = await pool.query(
-      'DELETE FROM vozes WHERE id = $1 RETURNING id, nome, voice_id, genero, descricao, padrao',
+      'DELETE FROM vozes WHERE id = $1 RETURNING id, nome, voice_id, genero, descricao, padrao, origem, xtts_id',
       [id]
     );
 
@@ -464,20 +616,25 @@ app.post('/api/falar', async (req, res) => {
 
   // Resolve a voz: aceita o voice_id (ex.: pt-BR-FranciscaNeural),
   // o id numérico da tabela, ou os nomes antigos (feminina/masculina).
+  // Voz clonada (origem='clone') usa o serviço XTTS; voz neural usa Edge TTS.
   let voiceId = mapearVozAntiga(voz) || String(voz || '').trim() || VOZES_PADRAO[0].voice_id;
+  let origemVoz = 'edge';
+  let xttsId = null;
 
   if (pool) {
     try {
       const ehIdNumerico = /^\d+$/.test(String(voz || ''));
       const resultado = await pool.query(
         ehIdNumerico
-          ? 'SELECT voice_id FROM vozes WHERE id = $1'
-          : 'SELECT voice_id FROM vozes WHERE voice_id = $1',
+          ? 'SELECT voice_id, origem, xtts_id FROM vozes WHERE id = $1'
+          : 'SELECT voice_id, origem, xtts_id FROM vozes WHERE voice_id = $1',
         [ehIdNumerico ? Number(voz) : voiceId]
       );
 
       if (resultado.rows.length > 0) {
         voiceId = resultado.rows[0].voice_id;
+        origemVoz = resultado.rows[0].origem || 'edge';
+        xttsId = resultado.rows[0].xtts_id || null;
       } else if (!VOZES_PADRAO.some(v => v.voice_id === voiceId)) {
         return res.status(400).json({ sucesso: false, mensagem: 'Voz inválida.' });
       }
@@ -489,6 +646,40 @@ app.post('/api/falar', async (req, res) => {
     return res.status(400).json({ sucesso: false, mensagem: 'Voz inválida.' });
   }
 
+  // Voz clonada: gera o áudio no serviço XTTS.
+  if (origemVoz === 'clone') {
+    if (!XTTS_CONFIGURADO) {
+      return xttsNaoConfigurado(res);
+    }
+    if (!xttsId) {
+      return res.status(400).json({ sucesso: false, mensagem: 'Voz clonada sem referência no serviço XTTS.' });
+    }
+    try {
+      const { ok, status, resp } = await chamarXTTS('/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', key: XTTS_KEY },
+        body: JSON.stringify({ text: textoFinal, voice: xttsId, language: 'pt', format: 'mp3', speed: 1.0 }),
+      });
+      if (!ok) {
+        return res.status(502).json({ sucesso: false, mensagem: `Serviço de clonagem respondeu com erro (HTTP ${status}).` });
+      }
+      const audio = Buffer.from(await resp.arrayBuffer());
+      if (!audio || audio.length === 0) {
+        return res.status(502).json({ sucesso: false, mensagem: 'Serviço de clonagem devolveu áudio vazio.' });
+      }
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Content-Length', audio.length);
+      return res.send(audio);
+    } catch (error) {
+      if (error && error.timeout) {
+        return res.status(502).json({ sucesso: false, mensagem: error.message });
+      }
+      console.error('Erro no serviço de clonagem (XTTS):', error && error.message ? error.message : error);
+      return res.status(502).json({ sucesso: false, mensagem: 'Serviço de clonagem indisponível no momento. Tente novamente.' });
+    }
+  }
+
+  // Voz neural (Edge TTS).
   try {
     const tts = new EdgeTTS();
     const resultado = await tts.generate(textoFinal, voiceId, {
